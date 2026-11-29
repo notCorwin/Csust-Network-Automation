@@ -1,13 +1,12 @@
 // swift-tools-version: 6.1
-import PackageDescription
 import Foundation
+import PackageDescription
 
-let hotspotDependency: Package.Dependency
-if let localPath = ProcessInfo.processInfo.environment["LOCAL_HOTSPOT_PATH"], !localPath.isEmpty {
-    hotspotDependency = .package(path: localPath)
-} else {
-    hotspotDependency = .package(url: "https://github.com/notCorwin/Sequoia-Hotspot.git", revision: "c61dbcbca15696b56f14ac8960cbb5ac585d03af")
-}
+let localHotspot = ProcessInfo.processInfo.environment["LOCAL_HOTSPOT_PATH"]
+let hotspotDep: Package.Dependency = (localHotspot?.isEmpty == false)
+    ? .package(path: localHotspot!)
+    : .package(url: "https://github.com/notCorwin/Sequoia-Hotspot.git", revision: "c61dbcbca15696b56f14ac8960cbb5ac585d03af")
+let hotspotCore: Target.Dependency = .product(name: "HotspotCore", package: "sequoia-hotspot")
 
 let package = Package(
     name: "NetworkAuto",
@@ -16,25 +15,10 @@ let package = Package(
         .library(name: "NetworkAutoCore", targets: ["NetworkAutoCore"]),
         .executable(name: "NetworkAuto", targets: ["NetworkAuto"])
     ],
-    dependencies: [hotspotDependency],
+    dependencies: [hotspotDep],
     targets: [
-        .target(
-            name: "NetworkAutoCore",
-            dependencies: [.product(name: "HotspotCore", package: "sequoia-hotspot")]
-        ),
-        .executableTarget(
-            name: "NetworkAuto",
-            dependencies: [
-                "NetworkAutoCore",
-                .product(name: "HotspotCore", package: "sequoia-hotspot")
-            ]
-        ),
-        .testTarget(
-            name: "NetworkAutoTests",
-            dependencies: [
-                "NetworkAutoCore",
-                .product(name: "HotspotCore", package: "sequoia-hotspot")
-            ]
-        )
+        .target(name: "NetworkAutoCore", dependencies: [hotspotCore]),
+        .executableTarget(name: "NetworkAuto", dependencies: ["NetworkAutoCore", hotspotCore]),
+        .testTarget(name: "NetworkAutoTests", dependencies: ["NetworkAutoCore", hotspotCore])
     ]
 )
