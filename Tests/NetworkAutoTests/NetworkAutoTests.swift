@@ -22,15 +22,10 @@ struct NetworkAutoCoreTests {
         for _ in 0..<10 { #expect(selectPrimaryIPv4Addresses(from: entries) == ["en0": "10.183.1.2", "en1": "192.168.1.5"]) }
     }
 
-    @Test("Config validation, portalPageURL derivation, and fingerprint")
-    func configValidationAndPortalURL() {
+    @Test("Credential validation and fingerprint")
+    func credentialValidationAndFingerprint() {
         let cfg = AppConfig(username: "account", password: "p&密+?#")
-        #expect(cfg.validationError() == nil && cfg.portalPageURL.absoluteString == "https://login.csust.edu.cn")
-        var custom = cfg; custom.loginURLString = "http://portal.example.edu.cn:802/eportal/login"
-        #expect(custom.portalPageURL.absoluteString == "http://portal.example.edu.cn")
-        var badURL = cfg; badURL.loginURLString = "not-a-url"; #expect(badURL.validationError() != nil)
-        var badClash = cfg; badClash.clashControllerAddress = "invalid"; #expect(badClash.validationError() != nil)
-        var goodClash = cfg; goodClash.clashControllerAddress = "http://127.0.0.1:9097"; #expect(goodClash.validationError() == nil)
+        #expect(cfg.validationError() == nil)
         var changed = cfg; changed.password = "different"; #expect(configFingerprint(cfg) != configFingerprint(changed))
     }
 
@@ -152,7 +147,7 @@ struct NetworkAutoCoreTests {
             let engine = AutoLoginEngine(store: store, snapshot: snapshot, retryDelays: [], authenticate: { _, _, _ in
                 if calls.modify({ $0 += 1; return $0 }) == 1 { firstEntered.open(); _ = await allowFirst.wait(timeout: .seconds(3)); return (.credentials, "direct") }
                 return (.online, "direct")
-            }, onUpdate: { s, _, _ in if !s.checking && s.phase == .online { secondDone.open() } })
+            }, onUpdate: { s, _ in if !s.checking && s.phase == .online { secondDone.open() } })
             await engine.start()
             #expect(await firstEntered.wait(timeout: .seconds(3)))
             await engine.checkNow(); allowFirst.open()
@@ -172,7 +167,7 @@ struct NetworkAutoCoreTests {
             let authedIP = LockedBox(""), observed = LockedBox(AppState()), waitingDone = AsyncGate(), retriesDone = AsyncGate()
             let engine = AutoLoginEngine(store: store, snapshot: snapshot, retryDelays: [0.05, 0.05], ipWaitTimeout: 0.2,
                 authenticate: { _, ip, _ in authedIP.set(ip); return (.retry("temporary"), "direct") },
-                onUpdate: { s, _, _ in
+                onUpdate: { s, _ in
                     observed.set(s)
                     if !s.checking && s.phase == .waitingIP { waitingDone.open() }
                     if !s.checking && s.phase == .retry && s.attempt >= 3 { retriesDone.open() }
@@ -188,59 +183,6 @@ struct NetworkAutoCoreTests {
             #expect(authedIP.get() == "10.183.0.2" && observed.get().attempt == 3 && ContinuousClock.now - started >= .milliseconds(80))
             await engine.stop()
         }
-    }
-
-    @Test("Clash traffic evidence, healthy DoH pool immunity, and surgical DNS stall IDs")
-    func clashTrafficEvidenceAndDNSStall() {
-        func dns(_ id: String, _ d: Int64) -> ClashConnections.Connection {
-            .init(id: id, metadata: .init(host: "", destinationPort: "443", network: "tcp", type: "Inner", destinationIP: "223.5.5.5"), download: d, upload: 1500, chains: ["DIRECT"])
-        }
-        let net = ClashConnections.Connection(id: "internet", metadata: .init(host: "example.com", destinationPort: "443", network: "tcp", type: "Tun", destinationIP: "198.18.0.1"), download: 1, upload: 10, chains: ["node"])
-        var ev = ClashTrafficEvidence()
-        #expect(ev.observe(.init(downloadTotal: 100, connections: [dns("d1", 1000), dns("d2", 1000), net]), now: 0) == .unknown)
-        #expect(ev.observe(.init(downloadTotal: 500, connections: [dns("d1", 1200), dns("d2", 1000), net]), now: 2) == .unknown)
-        #expect(ev.observe(.init(downloadTotal: 900, connections: [dns("d1", 1400), dns("d2", 1100), net]), now: 5) == .unknown)
-        let obs1 = ev.observeDetailed(.init(downloadTotal: 900, connections: [dns("d1", 1400), dns("d2", 1100), net]), now: 6)
-        let obs2 = ev.observeDetailed(.init(downloadTotal: 900, connections: [dns("d1", 1400), dns("d2", 1100), net]), now: 9)
-        #expect(obs1.status == .unknown && obs2.status == .dnsStalled && obs2.stalledDNSConnectionIDs == ["d1", "d2"])
-    }
-
-    @Test("Clash YAML config parsing handles quotes, comments, CRLF, and HTTP controller")
-    func clashYAMLConfigParsing() {
-        #expect(ClashController.configuredSocket(in: "external-controller-unix: '/tmp/clash.sock' # comment\r\n") == "/tmp/clash.sock")
-        #expect(ClashController.configuredSocket(in: "external-controller-unix: \"/tmp/clash.sock\" # comment\n") == "/tmp/clash.sock")
-        #expect(ClashController.configuredSocket(in: "external-controller-unix: ''\n") == nil)
-        #expect(ClashController.configuredSocket(in: "  external-controller-unix: /tmp/nested.sock\n") == nil)
-        #expect(ClashController.configuredHTTPEndpoint(in: "external-controller: 127.0.0.1:9097 # api\nsecret: \"my-secret\" # token\n") == .http(URL(string: "http://127.0.0.1:9097")!, secret: "my-secret"))
-    }
-
-    @Test("Clash Unix socket IPC supports GET, surgical DELETE /connections/{id}, and DELETE /connections")
-    func clashUnixSocketIPC() throws {
-        let path = "/tmp/csust-ipc-\(UUID().uuidString).sock", listener = socket(AF_UNIX, SOCK_STREAM, 0)
-        #expect(listener >= 0); defer { close(listener); unlink(path) }
-        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX); addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: Array(path.utf8) + [0]) }
-        let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        #expect(bound == 0 && listen(listener, 3) == 0)
-
-        let finished = DispatchSemaphore(value: 0), seen = LockedBox([String]())
-        DispatchQueue.global(qos: .utility).async {
-            defer { finished.signal() }
-            for _ in 0..<3 {
-                let client = accept(listener, nil, nil); guard client >= 0 else { return }; defer { close(client) }
-                var bytes = [UInt8](repeating: 0, count: 4096); let count = recv(client, &bytes, bytes.count, 0); guard count > 0 else { return }
-                let firstLine = String(decoding: bytes.prefix(count), as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
-                seen.modify { $0.append(firstLine) }
-                let resp = Array((firstLine.hasPrefix("GET ") ? "HTTP/1.0 200 OK\r\n\r\n{\"downloadTotal\":3,\"connections\":null}" : "HTTP/1.0 204 No Content\r\n\r\n").utf8)
-                resp.withUnsafeBytes { _ = send(client, $0.baseAddress!, resp.count, 0) }
-            }
-        }
-        let snapshot = try ClashController.readSnapshot(path: path, cancellation: CancellationSignal())
-        #expect(snapshot.downloadTotal == 3 && snapshot.connections == nil)
-        try ClashController.closeConnection(path: path, id: "dns-42", cancellation: CancellationSignal())
-        try ClashController.closeConnections(path: path, cancellation: CancellationSignal())
-        #expect(finished.wait(timeout: .now() + 3) == .success)
-        #expect(seen.get() == ["GET /connections HTTP/1.0", "DELETE /connections/dns-42 HTTP/1.0", "DELETE /connections HTTP/1.0"])
     }
 }
 

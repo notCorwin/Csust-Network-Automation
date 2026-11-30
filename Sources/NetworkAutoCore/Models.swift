@@ -20,51 +20,25 @@ public struct AppError: Error, LocalizedError, Sendable, Equatable {
 
 public enum AuthPhase: String, Codable, Equatable, Sendable {
     case idle = "", permission, outside, waitingIP = "waiting_ip", loggingIn = "login"
-    case online, retry, credentials, configError = "config_error", offline
+    case online, retry, credentials, configError = "config_error"
     public init(from decoder: Decoder) throws {
         self = AuthPhase(rawValue: (try? decoder.singleValueContainer().decode(String.self)) ?? "") ?? .idle
     }
 }
 
 public struct AppConfig: Equatable, Sendable {
-    public var username, password, campusSSID, loginURLString, clashControllerAddress: String
+    public var username, password: String
     public var launchAtLogin: Bool
     public static let `default` = AppConfig(username: "", password: "")
 
-    public init(
-        username: String, password: String,
-        campusSSID: String = AppConstants.defaultCampusSSID,
-        loginURLString: String = AppConstants.defaultCampusLoginURL.absoluteString,
-        launchAtLogin: Bool = true, clashControllerAddress: String = ""
-    ) {
-        self.username = username; self.password = password; self.campusSSID = campusSSID
-        self.loginURLString = loginURLString; self.launchAtLogin = launchAtLogin; self.clashControllerAddress = clashControllerAddress
-    }
-
-    public var trimmedSSID: String {
-        let s = campusSSID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? AppConstants.defaultCampusSSID : s
-    }
-
-    public var loginURL: URL? {
-        let s = loginURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: s), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https", url.host?.isEmpty == false else { return nil }
-        return url
-    }
-
-    public var portalPageURL: URL {
-        guard let url = loginURL, let host = url.host else { return AppConstants.defaultCampusPortalPageURL }
-        var c = URLComponents(); c.scheme = url.scheme ?? "https"; c.host = host
-        return c.url ?? AppConstants.defaultCampusPortalPageURL
+    public init(username: String, password: String, launchAtLogin: Bool = true) {
+        self.username = username
+        self.password = password
+        self.launchAtLogin = launchAtLogin
     }
 
     public func validationError() -> String? {
         if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty { return "账号或密码为空，请在设置中补充。" }
-        if campusSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "校园网 Wi-Fi 名称不能为空。" }
-        if loginURL == nil { return "认证接口地址无效，请输入有效的 http/https URL。" }
-        let clash = clashControllerAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clash.isEmpty, ClashEndpoint.parse(clash) == nil { return "Clash 控制器地址无效，请输入以 / 开头的 Socket 路径或 http(s) 地址。" }
         return nil
     }
 }
@@ -125,42 +99,36 @@ public final class AppInstanceLock: @unchecked Sendable {
     deinit { _ = flock(descriptor, LOCK_UN); close(descriptor) }
 }
 
-public final class CancellationSignal: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-    public init() {}
-    public func cancel() { lock.withLock { cancelled = true } }
-    public func isCancelled() -> Bool { lock.withLock { cancelled } }
-}
-
 public final class EngineSnapshot: @unchecked Sendable {
     private let lock = NSLock()
-    private var networks: [WiFiNetwork] = [], permissionAuthorized = false, internetConnected = false, generation: UInt64 = 0
+    private var networks: [WiFiNetwork] = [], permissionAuthorized = false, generation: UInt64 = 0
     public init() {}
 
-    public func update(networks: [WiFiNetwork], permissionAuthorized: Bool) {
+    public func update(networks: [WiFiNetwork], permissionAuthorized: Bool, pathChanged: Bool = false) {
         lock.withLock {
-            if self.networks != networks { internetConnected = false; generation &+= 1 }
-            self.networks = networks; self.permissionAuthorized = permissionAuthorized
+            if pathChanged || self.networks != networks || self.permissionAuthorized != permissionAuthorized {
+                generation &+= 1
+            }
+            self.networks = networks
+            self.permissionAuthorized = permissionAuthorized
         }
     }
-    public func updateConnectivity(_ connected: Bool) { lock.withLock { internetConnected = connected } }
-    public func invalidateNetwork() { lock.withLock { generation &+= 1; internetConnected = false } }
-    public func read() -> (networks: [WiFiNetwork], permissionAuthorized: Bool, internetConnected: Bool, generation: UInt64) {
-        lock.withLock { (networks, permissionAuthorized, internetConnected, generation) }
+    public func invalidateNetwork() { lock.withLock { generation &+= 1 } }
+    public func read() -> (networks: [WiFiNetwork], permissionAuthorized: Bool, generation: UInt64) {
+        lock.withLock { (networks, permissionAuthorized, generation) }
     }
 }
 
 public struct AppState: Codable, Equatable, Sendable {
     public var phase: AuthPhase = .idle, detail = "", network = "", route = "", configKey = ""
-    public var checkedAt: Int64 = 0, lastSuccess: Int64?, failureSince: Int64?
-    public var checking = false, notified = false, credentialsBlocked = false
+    public var checkedAt: Int64 = 0, lastSuccess: Int64?
+    public var checking = false, credentialsBlocked = false
     public var attempt: UInt32 = 0
 
     private enum CodingKeys: String, CodingKey {
-        case phase, detail, network, route, checking, notified, attempt
+        case phase, detail, network, route, checking, attempt
         case checkedAt = "checked_at", lastSuccess = "last_success"
-        case failureSince = "failure_since", credentialsBlocked = "credentials_blocked", configKey = "config_key"
+        case credentialsBlocked = "credentials_blocked", configKey = "config_key"
     }
 
     public init() {}
@@ -174,8 +142,6 @@ public struct AppState: Codable, Equatable, Sendable {
         checkedAt = try c.decodeIfPresent(Int64.self, forKey: .checkedAt) ?? 0
         checking = try c.decodeIfPresent(Bool.self, forKey: .checking) ?? false
         lastSuccess = try c.decodeIfPresent(Int64.self, forKey: .lastSuccess)
-        failureSince = try c.decodeIfPresent(Int64.self, forKey: .failureSince)
-        notified = try c.decodeIfPresent(Bool.self, forKey: .notified) ?? false
         credentialsBlocked = try c.decodeIfPresent(Bool.self, forKey: .credentialsBlocked) ?? false
         configKey = (try? c.decode(String.self, forKey: .configKey)) ?? (try? c.decode(UInt64.self, forKey: .configKey)).map(String.init) ?? ""
         attempt = try c.decodeIfPresent(UInt32.self, forKey: .attempt) ?? 0
@@ -183,15 +149,11 @@ public struct AppState: Codable, Equatable, Sendable {
 
     @discardableResult
     public mutating func transition(phase: AuthPhase, detail: String, now: Int64) -> Bool {
-        let changed = self.phase != phase || self.detail != detail, needsAction = phase == .credentials || phase == .configError
-        if needsAction && self.phase != phase { notified = false }
-        self.phase = phase; self.detail = detail; checkedAt = now
-        if phase == .online || phase == .outside || phase == .offline { failureSince = nil; notified = false }
+        let changed = self.phase != phase || self.detail != detail
+        self.phase = phase
+        self.detail = detail
+        if changed || checking || phase == .online { checkedAt = now }
         if phase == .online { lastSuccess = now }
-        if needsAction || phase == .retry {
-            let since = failureSince ?? now; failureSince = since
-            if !notified && (needsAction || now - since >= 120) { notified = true }
-        }
         return changed
     }
 }
@@ -200,5 +162,5 @@ public func routeLabel(_ route: String) -> String { route == "direct" ? "直连"
 public func routeNames() -> [String] { ["direct", "system"] }
 private func sha256Hex(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
 public func configFingerprint(_ config: AppConfig) -> String {
-    sha256Hex([config.username, sha256Hex(config.password), config.trimmedSSID, config.loginURLString.trimmingCharacters(in: .whitespacesAndNewlines)].joined(separator: "\u{0}"))
+    sha256Hex([config.username, sha256Hex(config.password), AppConstants.defaultCampusSSID, AppConstants.defaultCampusLoginURL.absoluteString].joined(separator: "\u{0}"))
 }

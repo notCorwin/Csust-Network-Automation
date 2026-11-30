@@ -31,7 +31,7 @@ public enum LoginService {
         serverURL: URL? = nil, systemProxy: URL? = nil, timeout: TimeInterval = AppConstants.loginRequestTimeoutSecs
     ) async -> (AuthOutcome, String) {
         if let err = config.validationError() { return (.retry(err), "") }
-        guard let target = serverURL ?? config.loginURL else { return (.retry("认证地址无效"), "") }
+        let target = serverURL ?? AppConstants.defaultCampusLoginURL
         let params = [
             ("callback", "dr1003"), ("login_method", "1"), ("user_account", ",0,\(config.username.trimmingCharacters(in: .whitespacesAndNewlines))"),
             ("user_password", config.password), ("wlan_user_ip", ip), ("wlan_user_ipv6", ""), ("wlan_user_mac", "000000000000"),

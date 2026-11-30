@@ -1,15 +1,14 @@
 import AppKit
 import Foundation
-import NetworkAutoCore
 import Symbols
 
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let model: AppModel, item = NSStatusBar.system.statusItem(withLength: 28), icon = NSImageView(frame: .zero), menu = NSMenu()
-    private var menuRefreshTimer: Timer?, statusItems: [NSMenuItem] = [], online: Bool
+    private var menuRefreshTimer: Timer?, statusItems: [NSMenuItem] = []
 
     init(model: AppModel) {
-        self.model = model; self.online = model.internetStatus.isConnected
+        self.model = model
         super.init()
         item.autosaveName = "NetworkAuto"
         guard let button = item.button else { return }
@@ -20,13 +19,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             icon.centerXAnchor.constraint(equalTo: button.centerXAnchor), icon.centerYAnchor.constraint(equalTo: button.centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 20), icon.heightAnchor.constraint(equalToConstant: 20)
         ])
-        updateIcon(connected: online, animated: false)
+        updateIcon(for: model.internetStatus, animated: false)
         menu.delegate = self; menu.autoenablesItems = false; item.menu = menu
-        button.setAccessibilityLabel(online ? "互联网已连接" : "互联网未连接")
         model.onInternetStatusChange = { [weak self] status in
-            guard let self else { return }
-            if self.online != status.isConnected { self.online = status.isConnected; self.updateIcon(connected: status.isConnected, animated: true) }
-            self.item.button?.setAccessibilityLabel("互联网：\(status.title)")
+            self?.updateIcon(for: status, animated: true)
         }
     }
 
@@ -38,13 +34,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if let key, let position { UserDefaults.standard.set(position, forKey: key) }
     }
 
-    private func updateIcon(connected: Bool, animated: Bool) {
-        let name = connected ? "network" : "network.slash"
-        let base = NSImage(systemSymbolName: name, accessibilityDescription: name) ?? NSImage(size: NSSize(width: 17, height: 17))
+    private func updateIcon(for status: InternetStatus, animated: Bool) {
+        let name = switch status {
+        case .waitingForPath: "hourglass"
+        case .pathAvailable: "network"
+        case .pathUnavailable: "network.slash"
+        case .sleeping: "moon.zzz"
+        }
+        let label = "互联网：\(status.title)"
+        item.button?.setAccessibilityLabel(label)
+        let base = NSImage(systemSymbolName: name, accessibilityDescription: label) ?? NSImage(size: NSSize(width: 17, height: 17))
         let img = base.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 17, weight: .regular).applying(.preferringHierarchical())) ?? base
         if animated { icon.setSymbolImage(img, contentTransition: .replace.upUp.byLayer) } else { icon.image = img }
         icon.removeAllSymbolEffects()
-        if !connected { icon.addSymbolEffect(.pulse, options: .repeating) }
+        if status == .pathUnavailable { icon.addSymbolEffect(.pulse, options: .repeating) }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -73,7 +76,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         action("打开校园网登录页", #selector(openPortalPage), sym: "safari")
         action("打开日志目录", #selector(openLogsFolder), sym: "doc.text.magnifyingglass")
-        action("复制诊断信息", #selector(copyDiagnostics), sym: "doc.on.clipboard")
         menu.addItem(.separator())
         action("设置…", #selector(openSettings), key: ",", sym: "gearshape")
         action("退出", #selector(quit), key: "q", sym: "power")
@@ -82,7 +84,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func openPortalPage() { model.openPortalPage() }
     @objc private func openLogsFolder() { model.openLogsFolder() }
-    @objc private func copyDiagnostics() { model.copyDiagnosticsToPasteboard() }
     @objc private func openSettings() { (NSApp.delegate as? AppDelegate)?.openSettingsWindow() }
     @objc private func quit() { model.quit() }
 }
