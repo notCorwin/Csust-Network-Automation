@@ -38,8 +38,26 @@ public struct AppConfig: Equatable, Sendable {
     }
 
     public func validationError() -> String? {
-        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty { return "账号或密码为空，请在设置中补充。" }
-        return nil
+        do {
+            _ = try CampusCredentials(config: self)
+            return nil
+        } catch {
+            return error.message
+        }
+    }
+}
+
+struct CampusCredentials: Sendable {
+    let username: String
+    let password: String
+
+    init(config: AppConfig) throws(AppError) {
+        let username = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !username.isEmpty, !config.password.isEmpty else {
+            throw AppError(message: "账号或密码为空，请在设置中补充。")
+        }
+        self.username = username
+        password = config.password
     }
 }
 
@@ -158,8 +176,19 @@ public struct AppState: Codable, Equatable, Sendable {
     }
 }
 
-public func routeLabel(_ route: String) -> String { route == "direct" ? "直连" : route == "system" ? "系统代理" : "尚未选择" }
-public func routeNames() -> [String] { ["direct", "system"] }
+enum AuthRoute: String, CaseIterable, Sendable {
+    case direct, system
+
+    var label: String {
+        switch self {
+        case .direct: "直连"
+        case .system: "系统代理"
+        }
+    }
+}
+
+public func routeLabel(_ route: String) -> String { AuthRoute(rawValue: route)?.label ?? "尚未选择" }
+public func routeNames() -> [String] { AuthRoute.allCases.map(\.rawValue) }
 private func sha256Hex(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
 public func configFingerprint(_ config: AppConfig) -> String {
     sha256Hex([config.username, sha256Hex(config.password), AppConstants.defaultCampusSSID, AppConstants.defaultCampusLoginURL.absoluteString].joined(separator: "\u{0}"))

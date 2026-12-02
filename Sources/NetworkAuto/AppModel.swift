@@ -329,14 +329,14 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     func saveConfig(_ newConfig: AppConfig) async -> Result<String, AppError> {
         guard started else { return .failure(AppError(message: "应用正在退出，请重新打开后保存。")) }
         guard configSaveTask == nil else { return .failure(AppError(message: "设置正在保存，请稍后重试。")) }
-        if let err = newConfig.validationError() { return .failure(AppError(message: err)) }
-
         let store = self.store
         let task = Task.detached(priority: .userInitiated) { try store.saveConfig(newConfig) }
         configSaveTask = task
         defer { configSaveTask = nil }
         do {
             try await task.value
+        } catch AppStore.StoreError.invalidConfig(let message) {
+            return .failure(AppError(message: message))
         } catch is SecretStoreError {
             return .failure(AppError(message: "无法保存校园网密码。请解锁系统钥匙串并允许本应用访问后重试。"))
         } catch {

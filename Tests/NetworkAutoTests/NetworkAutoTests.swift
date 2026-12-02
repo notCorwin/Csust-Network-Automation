@@ -19,14 +19,17 @@ struct NetworkAutoCoreTests {
             InterfaceIPv4Entry(interfaceName: "en0", ip: "10.183.1.99", isUpAndRunning: true),
             InterfaceIPv4Entry(interfaceName: "en1", ip: "192.168.1.5", isUpAndRunning: true)
         ]
-        for _ in 0..<10 { #expect(selectPrimaryIPv4Addresses(from: entries) == ["en0": "10.183.1.2", "en1": "192.168.1.5"]) }
+        #expect(selectPrimaryIPv4Addresses(from: entries).mapValues(\.rawValue) == ["en0": "10.183.1.2", "en1": "192.168.1.5"])
     }
 
-    @Test("Credential validation and fingerprint")
-    func credentialValidationAndFingerprint() {
-        let cfg = AppConfig(username: "account", password: "p&密+?#")
-        #expect(cfg.validationError() == nil)
-        var changed = cfg; changed.password = "different"; #expect(configFingerprint(cfg) != configFingerprint(changed))
+    @Test("Campus credentials reject blank accounts and empty passwords")
+    func credentialValidation() throws {
+        let missing = AppError(message: "账号或密码为空，请在设置中补充。")
+        #expect(throws: missing) { try CampusCredentials(config: AppConfig(username: " \n ", password: "p")) }
+        #expect(throws: missing) { try CampusCredentials(config: AppConfig(username: "account", password: "")) }
+        let credentials = try CampusCredentials(config: AppConfig(username: "\t account \n", password: " p&密+?# "))
+        #expect(credentials.username == "account")
+        #expect(credentials.password == " p&密+?# ")
     }
 
     @Test("Dr.COM response parsing")
@@ -72,6 +75,7 @@ struct NetworkAutoCoreTests {
             systemProxy: proxy ? URL(string: "http://127.0.0.1:\(port)")! : nil, timeout: 3
         )
         #expect(result.0 == .online)
+        #expect(result.1 == (proxy ? "system" : "direct"))
         #expect(await requestDone.wait(timeout: .seconds(3)))
         let raw = captured.get()
         #expect(raw.contains("user_password=p%26%E5%AF%86%2B%3F%23") && raw.contains("wlan_user_ip=10.183.0.2") && !raw.contains("p&密+?#"))
@@ -94,9 +98,38 @@ struct NetworkAutoCoreTests {
             #expect(v2 != nil && !String(decoding: v2!, as: UTF8.self).contains("migrated-secret"))
             let reloaded = AppStore(defaults: defaults, paths: paths, secretStore: secrets)
             #expect(try reloaded.config().get() == loaded)
-            store.saveState(legacyState)
             var expected = legacyState; expected.checking = false
             #expect(reloaded.loadState() == expected)
+            try FileManager.default.removeItem(at: paths.legacyState)
+            #expect(store.loadState() == expected)
+        }
+    }
+
+    @Test("Saving settings only advances the authentication revision when credentials change")
+    func settingsAuthenticationRevision() async throws {
+        try await withTempEnv("revision") { paths, defaults in
+            let store = AppStore(defaults: defaults, paths: paths, secretStore: InMemorySecretStore())
+            #expect(try store.config().get() == .default)
+            #expect(throws: AppError.self) { try store.effectiveConfig().get() }
+            let initialRevision = store.authenticationConfig().revision
+
+            let credentials = AppConfig(username: " account ", password: "secret")
+            try store.saveConfig(credentials)
+            let savedRevision = store.authenticationConfig().revision
+            #expect(savedRevision != initialRevision)
+            #expect(try store.effectiveConfig().get() == credentials)
+
+            var settings = credentials
+            settings.launchAtLogin.toggle()
+            try store.saveConfig(settings)
+            #expect(store.isCurrentAuthenticationConfig(savedRevision))
+
+            settings.password = ""
+            #expect(throws: AppStore.StoreError.invalidConfig("账号或密码为空，请在设置中补充。")) {
+                try store.saveConfig(settings)
+            }
+            #expect(store.isCurrentAuthenticationConfig(savedRevision))
+            #expect(try store.effectiveConfig().get().password == credentials.password)
         }
     }
 
@@ -163,7 +196,7 @@ struct NetworkAutoCoreTests {
             let store = AppStore(defaults: defaults, paths: paths, secretStore: InMemorySecretStore())
             try store.saveConfig(AppConfig(username: "u", password: "p"))
             let snapshot = EngineSnapshot()
-            snapshot.update(networks: [WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: nil)], permissionAuthorized: true)
+            snapshot.update(networks: [WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "169.254.1.1")], permissionAuthorized: true)
             let authedIP = LockedBox(""), observed = LockedBox(AppState()), waitingDone = AsyncGate(), retriesDone = AsyncGate()
             let engine = AutoLoginEngine(store: store, snapshot: snapshot, retryDelays: [0.05, 0.05], ipWaitTimeout: 0.2,
                 authenticate: { _, ip, _ in authedIP.set(ip); return (.retry("temporary"), "direct") },
@@ -203,21 +236,45 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
 }
 
 private final class AsyncGate: @unchecked Sendable {
-    private let lock = NSLock(); private var opened = false, waiters: [CheckedContinuation<Void, Never>] = []
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [UUID: AsyncStream<Void>.Continuation] = [:]
+
     func open() {
-        let pending = lock.withLock { guard !opened else { return [CheckedContinuation<Void, Never>]() }; opened = true; defer { waiters.removeAll() }; return waiters }
-        pending.forEach { $0.resume() }
+        let pending = lock.withLock {
+            opened = true
+            defer { waiters.removeAll() }
+            return Array(waiters.values)
+        }
+        for waiter in pending {
+            waiter.yield(())
+            waiter.finish()
+        }
     }
+
     func wait(timeout: Duration) async -> Bool {
-        if lock.withLock({ opened }) { return true }
-        return await withTaskGroup(of: Bool.self) { g in
-            g.addTask {
-                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                    if self.lock.withLock({ if self.opened { return true }; self.waiters.append(c); return false }) { c.resume() }
-                }; return true
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let registered = lock.withLock {
+            guard !opened else { return false }
+            waiters[id] = continuation
+            return true
+        }
+        guard registered else { return true }
+        defer { _ = lock.withLock { waiters.removeValue(forKey: id) } }
+
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var iterator = stream.makeAsyncIterator()
+                return await iterator.next() != nil
             }
-            g.addTask { try? await Task.sleep(for: timeout); return false }
-            let first = await g.next() ?? false; g.cancelAll(); return first
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
         }
     }
 }

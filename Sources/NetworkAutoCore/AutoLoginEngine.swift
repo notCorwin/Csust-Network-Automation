@@ -3,6 +3,9 @@ import Foundation
 public actor AutoLoginEngine {
     public typealias AuthenticateClosure = @Sendable (AppConfig, String, @escaping @Sendable () -> Bool) async -> (AuthOutcome, String)
     public typealias UpdateClosure = @Sendable (AppState, UpdateContext) -> Void
+    private typealias AuthenticateWithCredentials = @Sendable (
+        AppConfig, CampusCredentials, String, @escaping @Sendable () -> Bool
+    ) async -> (AuthOutcome, String)
 
     public struct UpdateContext: Equatable, Sendable {
         fileprivate let networkGeneration: UInt64
@@ -14,22 +17,13 @@ public actor AutoLoginEngine {
         }
     }
 
-    private struct CampusSession {
-        let generation: UInt64
-        let network: WiFiNetwork
-        let credentialRevision: UInt64
-        let expiresAt: ContinuousClock.Instant
-    }
-
-    private static let sessionLifetime: Duration = .seconds(60)
-    private static let credentialsMsg = "认证信息被拒绝，请在设置中修改账号密码，或打开校园网登录页查看。"
-
-    private let store: AppStore, snapshot: EngineSnapshot, authenticate: AuthenticateClosure
+    private let store: AppStore, snapshot: EngineSnapshot, authenticate: AuthenticateWithCredentials
     private let retryDelays: [TimeInterval], ipWaitTimeout: TimeInterval, onUpdate: UpdateClosure?
     public let logger: LogStore
 
-    private var state: AppState, savedState: AppState
-    private var stateGeneration: UInt64?, stateCredentialRevision: UInt64?, session: CampusSession?
+    private var authentication: CampusAuthentication
+    private var savedState: AppState
+    private var state: AppState { authentication.state }
     private var publishedState: (state: AppState, context: UpdateContext)?
     private var stopped = false, pending = false, pendingManual = false
     private var workerTask: Task<Void, Never>?
@@ -38,18 +32,38 @@ public actor AutoLoginEngine {
     public init(
         store: AppStore, logger: LogStore? = nil, snapshot: EngineSnapshot,
         retryDelays: [TimeInterval] = [1.0, 2.0], ipWaitTimeout: TimeInterval = 5.0,
-        authenticate: @escaping AuthenticateClosure = { await LoginService.login(config: $0, ip: $1, stillConnected: $2) },
+        authenticate: @escaping AuthenticateClosure,
         onUpdate: UpdateClosure? = nil
+    ) {
+        self.init(store: store, logger: logger, snapshot: snapshot, retryDelays: retryDelays, ipWaitTimeout: ipWaitTimeout,
+                  authenticateWithCredentials: { config, _, ip, stillConnected in await authenticate(config, ip, stillConnected) },
+                  onUpdate: onUpdate)
+    }
+
+    public init(
+        store: AppStore, logger: LogStore? = nil, snapshot: EngineSnapshot,
+        retryDelays: [TimeInterval] = [1.0, 2.0], ipWaitTimeout: TimeInterval = 5.0,
+        onUpdate: UpdateClosure? = nil
+    ) {
+        self.init(store: store, logger: logger, snapshot: snapshot, retryDelays: retryDelays, ipWaitTimeout: ipWaitTimeout,
+                  authenticateWithCredentials: { _, credentials, ip, stillConnected in
+                      await LoginService.login(credentials: credentials, ip: ip, stillConnected: stillConnected)
+                  }, onUpdate: onUpdate)
+    }
+
+    private init(
+        store: AppStore, logger: LogStore?, snapshot: EngineSnapshot, retryDelays: [TimeInterval], ipWaitTimeout: TimeInterval,
+        authenticateWithCredentials: @escaping AuthenticateWithCredentials, onUpdate: UpdateClosure?
     ) {
         self.store = store
         self.logger = logger ?? LogStore(paths: store.paths)
         self.snapshot = snapshot
         self.retryDelays = retryDelays
         self.ipWaitTimeout = ipWaitTimeout
-        self.authenticate = authenticate
+        authenticate = authenticateWithCredentials
         self.onUpdate = onUpdate
         let loaded = store.loadState()
-        state = loaded
+        authentication = CampusAuthentication(state: loaded)
         savedState = loaded
     }
 
@@ -82,135 +96,72 @@ public actor AutoLoginEngine {
     }
 
     private func runCycle(manual: Bool) async {
-        if manual {
-            session = nil
-            state.credentialsBlocked = false
-            state.attempt = 0
-        }
+        if manual { authentication.requestManualCheck() }
         defer { finishCycle() }
 
         while !stopped && !Task.isCancelled {
             let current = snapshot.read()
-            let generationChanged = stateGeneration != current.generation
-            if generationChanged {
-                stateGeneration = current.generation
-                session = nil
-                state.route = ""
-                state.attempt = 0
-                state.checking = false
-            }
-            guard current.permissionAuthorized else {
-                resetLink()
-                record(.permission, "需要定位权限才能读取 Wi‑Fi 名称，请在系统设置中允许本 App。")
+            let generationChanged = authentication.observeNetworkGeneration(current.generation)
+            guard current.permissionAuthorized, let network = selectNetwork(current.networks) else {
+                record(authentication.loseCampusNetwork(permissionAuthorized: current.permissionAuthorized, now: timestamp))
                 return
             }
-            guard let network = selectNetwork(current.networks) else {
-                resetLink()
-                record(.outside, "未连接校园网（\(AppConstants.defaultCampusSSID)），等待网络变化。")
-                return
-            }
-            state.network = network.key
-            guard let ip = network.ip, usableIPv4(ip) else {
-                if !generationChanged && !manual && state.phase == .waitingIP && !state.checking { return }
-                state.checking = true
-                record(.waitingIP, "已连接校园 Wi‑Fi，等待分配 IPv4 地址…")
+            authentication.observeCampusNetwork(network)
+            guard let address = network.usableAddress else {
+                guard authentication.shouldWaitForAddress(networkChanged: generationChanged, manual: manual) else { return }
+                record(authentication.waitForAddress(now: timestamp))
                 await pollUntil(timeout: ipWaitTimeout, stepMs: 100) { snapshot.read().generation != current.generation }
                 if snapshot.read().generation != current.generation { continue }
                 return
             }
 
-            let credentials = store.authenticationConfig()
-            let revision = credentials.revision
-            let config: AppConfig
-            switch credentials.config {
+            let configSnapshot = store.authenticationConfig()
+            let revision = configSnapshot.revision
+            let config: (settings: AppConfig, credentials: CampusCredentials)
+            switch configSnapshot.config {
             case .failure(let error):
-                stateCredentialRevision = revision
-                state.route = ""
-                record(.configError, error.message)
+                record(authentication.rejectConfiguration(error, revision: revision, now: timestamp))
                 return
             case .success(let value):
                 config = value
             }
 
-            let matchingSession = session.flatMap { cached in
-                cached.generation == current.generation && cached.network == network && cached.credentialRevision == revision
-                    ? cached : nil
-            }
-            if let matchingSession, ContinuousClock.now < matchingSession.expiresAt { return }
-
-            if stateCredentialRevision != revision {
-                let fingerprint = configFingerprint(config)
-                if stateCredentialRevision != nil || state.configKey != fingerprint {
-                    state.configKey = fingerprint
-                    state.credentialsBlocked = false
-                    state.attempt = 0
-                    state.route = ""
-                }
-                stateCredentialRevision = revision
-            }
-            if state.credentialsBlocked {
-                record(.credentials, Self.credentialsMsg)
+            let attempt: CampusAuthentication.Attempt
+            switch authentication.nextAttempt(network: network, revision: revision, fingerprint: configFingerprint(config.settings), now: .now) {
+            case .reuseSession:
                 return
+            case .credentialsBlocked:
+                record(authentication.reportBlockedCredentials(now: timestamp))
+                return
+            case .signIn(let value):
+                attempt = value
             }
 
-            let generation = current.generation
-            let context = UpdateContext(networkGeneration: generation, credentialRevision: revision)
+            let context = UpdateContext(networkGeneration: current.generation, credentialRevision: attempt.credentialRevision)
             let stillConnected: @Sendable () -> Bool = { [snapshot, store] in
                 !Task.isCancelled && context.isCurrent(snapshot: snapshot, store: store)
             }
             guard stillConnected() else { continue }
 
-            state.attempt = state.attempt == .max ? .max : state.attempt + 1
-            state.checking = true
-            let confirming = matchingSession != nil && state.phase == .online
-            if !confirming { state.phase = .loggingIn }
-            state.detail = confirming ? "正在确认校园网会话…" : "正在登录校园网…"
+            authentication.beginAttempt(attempt)
             publish()
 
-            let (outcome, route) = await authenticate(config, ip, stillConnected)
+            let (outcome, route) = await authenticate(config.settings, config.credentials, address.rawValue, stillConnected)
             guard !stopped, !Task.isCancelled else { return }
             if !stillConnected() {
                 if pending { return }
                 continue
             }
-            state.route = route
-            switch outcome {
-            case .online:
-                session = CampusSession(generation: generation, network: network, credentialRevision: revision,
-                                        expiresAt: .now.advanced(by: Self.sessionLifetime))
-                state.attempt = 0
-                state.checking = false
-                record(.online, confirming ? "校园网会话有效。" : "登录成功或已经在线。")
-                return
-            case .credentials:
-                session = nil
-                state.credentialsBlocked = true
-                state.checking = false
-                record(.credentials, Self.credentialsMsg)
-                return
-            case .retry(let detail):
-                session = nil
-                if state.attempt >= 3 { state.checking = false }
-                record(.retry, detail)
-                if state.attempt >= 3 { return }
-                let delayIndex = Int(state.attempt) - 1
-                if retryDelays.indices.contains(delayIndex) {
-                    await pollUntil(timeout: retryDelays[delayIndex], stepMs: 50) { !stillConnected() }
-                }
-            case .networkChanged:
-                session = nil
-                state.checking = false
-                record(.retry, "网络已变化，将重新检查。")
-                return
+            record(authentication.completeAttempt(attempt, outcome: outcome, route: route, now: timestamp, instant: .now))
+            guard case .retry = outcome, !state.authenticationAttemptsExhausted else { return }
+            let delayIndex = Int(state.attempt) - 1
+            if retryDelays.indices.contains(delayIndex) {
+                await pollUntil(timeout: retryDelays[delayIndex], stepMs: 50) { !stillConnected() }
             }
         }
     }
 
-    private func resetLink() {
-        state.network = ""
-        state.route = ""
-        state.attempt = 0
-    }
+    private var timestamp: Int64 { Int64(Date().timeIntervalSince1970) }
 
     private func pollUntil(timeout: TimeInterval, stepMs: Int, stopWhen: () -> Bool) async {
         guard timeout > 0 else { return }
@@ -221,21 +172,19 @@ public actor AutoLoginEngine {
         }
     }
 
-    private func record(_ phase: AuthPhase, _ detail: String) {
-        let now = Int64(Date().timeIntervalSince1970)
-        let changed = state.transition(phase: phase, detail: detail, now: now)
+    private func record(_ changed: Bool) {
         guard currentUpdateContext() != nil else { return }
-        if changed && (phase != lastLoggedPhase || detail != lastLoggedDetail || now - lastLoggedAt >= 60) {
-            lastLoggedPhase = phase
-            lastLoggedDetail = detail
-            lastLoggedAt = now
+        if changed && (state.phase != lastLoggedPhase || state.detail != lastLoggedDetail || state.checkedAt - lastLoggedAt >= 60) {
+            lastLoggedPhase = state.phase
+            lastLoggedDetail = state.detail
+            lastLoggedAt = state.checkedAt
             logger.append(state: state)
         }
         publish()
     }
 
     private func finishCycle() {
-        state.checking = false
+        authentication.finishCheck()
         guard currentUpdateContext() != nil else { return }
         if state != savedState {
             store.saveState(state)
@@ -252,15 +201,8 @@ public actor AutoLoginEngine {
     }
 
     private func currentUpdateContext() -> UpdateContext? {
-        guard let generation = stateGeneration, !stopped else { return nil }
-        let revision: UInt64?
-        switch state.phase {
-        case .loggingIn, .online, .retry, .credentials, .configError:
-            revision = stateCredentialRevision
-        default:
-            revision = nil
-        }
-        let context = UpdateContext(networkGeneration: generation, credentialRevision: revision)
+        guard let generation = authentication.networkGeneration, !stopped else { return nil }
+        let context = UpdateContext(networkGeneration: generation, credentialRevision: authentication.updateCredentialRevision)
         return context.isCurrent(snapshot: snapshot, store: store) ? context : nil
     }
 }

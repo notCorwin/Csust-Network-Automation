@@ -30,52 +30,68 @@ public enum LoginService {
         config: AppConfig, ip: String, stillConnected: @escaping @Sendable () -> Bool,
         serverURL: URL? = nil, systemProxy: URL? = nil, timeout: TimeInterval = AppConstants.loginRequestTimeoutSecs
     ) async -> (AuthOutcome, String) {
-        if let err = config.validationError() { return (.retry(err), "") }
+        let credentials: CampusCredentials
+        do {
+            credentials = try CampusCredentials(config: config)
+        } catch {
+            return (.retry(error.message), "")
+        }
+        return await login(credentials: credentials, ip: ip, stillConnected: stillConnected,
+                           serverURL: serverURL, systemProxy: systemProxy, timeout: timeout)
+    }
+
+    static func login(
+        credentials: CampusCredentials, ip: String, stillConnected: @escaping @Sendable () -> Bool,
+        serverURL: URL? = nil, systemProxy: URL? = nil, timeout: TimeInterval = AppConstants.loginRequestTimeoutSecs
+    ) async -> (AuthOutcome, String) {
         let target = serverURL ?? AppConstants.defaultCampusLoginURL
         let params = [
-            ("callback", "dr1003"), ("login_method", "1"), ("user_account", ",0,\(config.username.trimmingCharacters(in: .whitespacesAndNewlines))"),
-            ("user_password", config.password), ("wlan_user_ip", ip), ("wlan_user_ipv6", ""), ("wlan_user_mac", "000000000000"),
+            ("callback", "dr1003"), ("login_method", "1"), ("user_account", ",0,\(credentials.username)"),
+            ("user_password", credentials.password), ("wlan_user_ip", ip), ("wlan_user_ipv6", ""), ("wlan_user_mac", "000000000000"),
             ("wlan_ac_ip", ""), ("wlan_ac_name", ""), ("jsVersion", "4.2.1"), ("terminal_type", "1"), ("lang", "zh-cn"), ("v", "8207")
         ]
         var origin = URLComponents(url: target, resolvingAgainstBaseURL: false); origin?.path = "/"; origin?.query = nil; origin?.fragment = nil
         let referer = origin?.url?.absoluteString ?? ""
         var errors: [String] = [], lastRoute = ""
 
-        for route in routeNames() {
+        for route in AuthRoute.allCases {
             if !stillConnected() || Task.isCancelled { return (.networkChanged, lastRoute) }
-            lastRoute = route
+            lastRoute = route.rawValue
             guard let request = makeRequest(url: target, parameters: params, referer: referer) else { errors.append("认证地址无效"); continue }
-            switch await perform(request: request, route: route, shouldContinue: stillConnected, systemProxy: systemProxy, timeout: timeout) {
+            let response = await perform(request: request, route: route, shouldContinue: stillConnected, systemProxy: systemProxy, timeout: timeout)
+            if !stillConnected() || Task.isCancelled { return (.networkChanged, lastRoute) }
+            switch response {
             case .failure(let err):
-                if !stillConnected() || Task.isCancelled { return (.networkChanged, lastRoute) }
-                errors.append("\(routeLabel(route))：\(err.message)")
+                errors.append("\(route.label)：\(err.message)")
             case .success(let res):
-                if !stillConnected() || Task.isCancelled { return (.networkChanged, lastRoute) }
                 let outcome: AuthOutcome
                 if (300...399).contains(res.status) { outcome = parseResponse(res.redirect ?? "") }
                 else if (200...299).contains(res.status) {
-                    guard let text = String(data: res.body, encoding: .utf8) else { errors.append("\(routeLabel(route))：响应读取失败"); continue }
+                    guard let text = String(data: res.body, encoding: .utf8) else { errors.append("\(route.label)：响应读取失败"); continue }
                     outcome = parseResponse(text)
-                } else { errors.append("\(routeLabel(route))：认证服务器返回 HTTP \(res.status)"); continue }
-                if case .retry(let detail) = outcome { errors.append("\(routeLabel(route))：\(detail)") } else { return (outcome, lastRoute) }
+                } else { errors.append("\(route.label)：认证服务器返回 HTTP \(res.status)"); continue }
+                if case .retry(let detail) = outcome { errors.append("\(route.label)：\(detail)") } else { return (outcome, lastRoute) }
             }
         }
-        return (.retry(errors.isEmpty ? "认证失败，将自动重试。" : errors.joined(separator: "；")), lastRoute)
+        return (.retry(errors.joined(separator: "；")), lastRoute)
     }
 
     private static func perform(
-        request: URLRequest, route: String, shouldContinue: @escaping @Sendable () -> Bool, systemProxy: URL?, timeout: TimeInterval
+        request: URLRequest, route: AuthRoute, shouldContinue: @escaping @Sendable () -> Bool, systemProxy: URL?, timeout: TimeInterval
     ) async -> Result<(status: Int, body: Data, redirect: String?), AppError> {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = false; cfg.timeoutIntervalForRequest = timeout; cfg.timeoutIntervalForResource = timeout
         cfg.httpShouldSetCookies = false; cfg.urlCache = nil; cfg.httpCookieStorage = nil
-        if route == "direct" {
+        switch route {
+        case .direct:
             cfg.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0]
-        } else if route == "system", let systemProxy, let p = URLComponents(url: systemProxy, resolvingAgainstBaseURL: false),
-                  let host = p.host, let scheme = p.scheme?.lowercased() {
-            let port = p.port ?? (scheme == "https" ? 443 : 80)
-            cfg.connectionProxyDictionary = ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port, "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port]
-        } else if route != "system" { return .failure(AppError(message: "代理地址无效")) }
+        case .system:
+            if let systemProxy, let proxy = URLComponents(url: systemProxy, resolvingAgainstBaseURL: false),
+               let host = proxy.host, let scheme = proxy.scheme?.lowercased() {
+                let port = proxy.port ?? (scheme == "https" ? 443 : 80)
+                cfg.connectionProxyDictionary = ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port, "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port]
+            }
+        }
 
         let delegate = LoginSessionDelegate(), session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }

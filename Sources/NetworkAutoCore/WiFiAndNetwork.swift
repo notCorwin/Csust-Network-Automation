@@ -5,15 +5,48 @@ import HotspotCore
 import Network
 import ObjectiveC
 
+struct UsableIPv4Address: Equatable, Sendable {
+    let rawValue: String
+
+    init?(_ rawValue: String) {
+        let parts = rawValue.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = parts.compactMap { UInt8($0) }
+        guard parts.count == 4, octets.count == 4 else { return nil }
+
+        let first = octets[0], second = octets[1]
+        guard first != 0, first < 224, first != 127,
+              !(first == 169 && second == 254),
+              !(first == 198 && (second == 18 || second == 19)) else { return nil }
+        self.rawValue = rawValue
+    }
+}
+
 public struct WiFiNetwork: Equatable, Sendable {
     public let interfaceName: String, ssid: String?, bssid: String?, ip: String?
+    let usableAddress: UsableIPv4Address?
     public var key: String { "\(interfaceName) / \(bssid ?? "未知 BSSID") / \(ip ?? "未分配 IPv4")" }
+
+    init(interfaceName: String, ssid: String?, bssid: String?, ip: String?) {
+        self.init(interfaceName: interfaceName, ssid: ssid, bssid: bssid, ip: ip,
+                  usableAddress: ip.flatMap(UsableIPv4Address.init))
+    }
+
+    fileprivate init(interfaceName: String, ssid: String?, bssid: String?, usableAddress: UsableIPv4Address?) {
+        self.init(interfaceName: interfaceName, ssid: ssid, bssid: bssid, ip: usableAddress?.rawValue,
+                  usableAddress: usableAddress)
+    }
+
+    private init(interfaceName: String, ssid: String?, bssid: String?, ip: String?, usableAddress: UsableIPv4Address?) {
+        self.interfaceName = interfaceName
+        self.ssid = ssid
+        self.bssid = bssid
+        self.ip = ip
+        self.usableAddress = usableAddress
+    }
 }
 
 public func usableIPv4(_ value: String) -> Bool {
-    let parts = value.split(separator: ".", omittingEmptySubsequences: false), o = parts.compactMap { UInt8($0) }
-    return parts.count == 4 && o.count == 4 && o[0] != 0 && o[0] < 224 && o[0] != 127
-        && !(o[0] == 169 && o[1] == 254) && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
+    UsableIPv4Address(value) != nil
 }
 
 public func selectNetwork(_ networks: [WiFiNetwork]) -> WiFiNetwork? {
@@ -35,19 +68,24 @@ public func campusConnectionStatus(networks: [WiFiNetwork], permissionAuthorized
 }
 
 public func shouldFallbackForAuthentication(_ state: AppState, campus: WiFiNetwork?) -> Bool {
-    !state.checking && campus.map { state.network == $0.key } == true
-        && (state.phase == .credentials || state.phase == .configError || (state.phase == .retry && state.attempt >= 3))
+    campus.map { state.warrantsHotspotFallback(on: $0) } ?? false
 }
 
 struct InterfaceIPv4Entry: Equatable, Sendable { let interfaceName, ip: String; let isUpAndRunning: Bool }
 
-func selectPrimaryIPv4Addresses(from entries: [InterfaceIPv4Entry]) -> [String: String] {
-    var result: [String: String] = [:]
-    for e in entries where e.isUpAndRunning && usableIPv4(e.ip) && result[e.interfaceName] == nil { result[e.interfaceName] = e.ip }
+func selectPrimaryIPv4Addresses(from entries: [InterfaceIPv4Entry]) -> [String: UsableIPv4Address] {
+    var result: [String: UsableIPv4Address] = [:]
+    for entry in entries where entry.isUpAndRunning && result[entry.interfaceName] == nil {
+        result[entry.interfaceName] = UsableIPv4Address(entry.ip)
+    }
     return result
 }
 
 public func interfaceIPv4Addresses() -> [String: String] {
+    interfaceUsableIPv4Addresses().mapValues(\.rawValue)
+}
+
+private func interfaceUsableIPv4Addresses() -> [String: UsableIPv4Address] {
     var entries: [InterfaceIPv4Entry] = [], first: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&first) == 0, let head = first else { return [:] }
     defer { freeifaddrs(head) }
@@ -90,9 +128,9 @@ public final class WiFiMonitor: NSObject, CWEventDelegate, @unchecked Sendable {
     }
 
     public func networks() -> [WiFiNetwork] {
-        let addrs = interfaceIPv4Addresses()
+        let addrs = interfaceUsableIPv4Addresses()
         return (client.interfaces() ?? []).compactMap { i in
-            i.interfaceName.map { WiFiNetwork(interfaceName: $0, ssid: i.ssid(), bssid: i.bssid(), ip: addrs[$0]) }
+            i.interfaceName.map { WiFiNetwork(interfaceName: $0, ssid: i.ssid(), bssid: i.bssid(), usableAddress: addrs[$0]) }
         }
     }
 

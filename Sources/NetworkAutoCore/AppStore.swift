@@ -31,7 +31,8 @@ public final class AppStore: @unchecked Sendable {
     private let defaults: UserDefaults, secretStore: any SecretStore
     private let lock = NSLock(), saveLock = NSLock()
     public let paths: AppPaths
-    private var storedConfig = AppConfig.default, configError: String?
+    private var storedConfig: AppConfig, configError: AppError?
+    private var authenticationCredentials: Result<CampusCredentials, AppError>
     private var authenticationRevision: UInt64 = 0
     private var passwordFallbackURL: URL { paths.data.appendingPathComponent("password") }
 
@@ -39,19 +40,20 @@ public final class AppStore: @unchecked Sendable {
         self.defaults = defaults; self.paths = paths; self.secretStore = secretStore
         let pwURL = paths.data.appendingPathComponent("password")
         var loaded = AppConfig.default, legacyPW: String?, hadLegacy = false
+        var migratedLegacy = false
 
         let previousPreferences = defaults.data(forKey: configKeyV2)
         if let data = previousPreferences {
             if let p = try? JSONDecoder().decode(StoredPreferences.self, from: data) {
                 loaded = AppConfig(username: p.username, password: "", launchAtLogin: p.launchAtLogin)
-            } else { configError = "配置格式错误，无法读取已保存设置。" }
+            } else { configError = AppError(message: "配置格式错误，无法读取已保存设置。") }
         } else if let (data, err) = defaults.data(forKey: legacyConfigKeyV1).map({ ($0, "配置格式错误，无法读取旧版设置。") })
                     ?? (try? Data(contentsOf: paths.legacyConfig)).map({ ($0, "旧配置格式错误，无法完成迁移。") }) {
             hadLegacy = true
             if let legacy = try? JSONDecoder().decode(LegacyStoredConfig.self, from: data) {
                 loaded.username = legacy.username ?? ""
                 if let pw = legacy.password, !pw.isEmpty { legacyPW = pw }
-            } else { configError = err }
+            } else { configError = AppError(message: err) }
         }
         if configError == nil, legacyPW == nil, let pw = (try? String(contentsOf: pwURL, encoding: .utf8)), !pw.isEmpty { legacyPW = pw }
         if configError == nil {
@@ -66,18 +68,26 @@ public final class AppStore: @unchecked Sendable {
                     let encoded = try StoredPreferences.encode(loaded)
                     if encoded != previousPreferences { defaults.set(encoded, forKey: configKeyV2) }
                 }
-                if hadLegacy || legacyPW != nil { clearLegacy(pwURL) }
+                migratedLegacy = hadLegacy || legacyPW != nil
             } catch {
                 if let legacyPW {
                     loaded.password = legacyPW
                 } else if case .encodingFailure? = error as? SecretStoreError {
-                    configError = "无法读取保存的校园网密码，请在设置中重新输入。"
+                    configError = AppError(message: "无法读取保存的校园网密码，请在设置中重新输入。")
                 } else {
-                    configError = "无法读取校园网密码，请解锁系统钥匙串并允许本应用访问。"
+                    configError = AppError(message: "无法读取校园网密码，请解锁系统钥匙串并允许本应用访问。")
                 }
             }
         }
         storedConfig = loaded
+        if let configError {
+            authenticationCredentials = .failure(configError)
+        } else {
+            authenticationCredentials = Result { () throws(AppError) in
+                try CampusCredentials(config: loaded)
+            }
+        }
+        if migratedLegacy { clearLegacy(pwURL) }
     }
 
     private func clearLegacy(_ pwURL: URL) {
@@ -87,15 +97,12 @@ public final class AppStore: @unchecked Sendable {
     }
 
     public var settings: AppConfig { lock.withLock { storedConfig } }
-    public func config() -> Result<AppConfig, AppError> { lock.withLock { configError.map { .failure(AppError(message: $0)) } ?? .success(storedConfig) } }
-    public func effectiveConfig() -> Result<AppConfig, AppError> { authenticationConfig().config }
+    public func config() -> Result<AppConfig, AppError> { lock.withLock { configError.map { .failure($0) } ?? .success(storedConfig) } }
+    public func effectiveConfig() -> Result<AppConfig, AppError> { authenticationConfig().config.map(\.settings) }
 
-    func authenticationConfig() -> (config: Result<AppConfig, AppError>, revision: UInt64) {
+    func authenticationConfig() -> (config: Result<(settings: AppConfig, credentials: CampusCredentials), AppError>, revision: UInt64) {
         lock.withLock {
-            if let error = configError ?? storedConfig.validationError() {
-                return (.failure(AppError(message: error)), authenticationRevision)
-            }
-            return (.success(storedConfig), authenticationRevision)
+            (authenticationCredentials.map { (settings: storedConfig, credentials: $0) }, authenticationRevision)
         }
     }
 
@@ -104,16 +111,22 @@ public final class AppStore: @unchecked Sendable {
     }
 
     public func saveConfig(_ config: AppConfig) throws {
-        if let err = config.validationError() { throw StoreError.invalidConfig(err) }
+        let credentials: CampusCredentials
+        do {
+            credentials = try CampusCredentials(config: config)
+        } catch {
+            throw StoreError.invalidConfig(error.message)
+        }
         let encoded = try StoredPreferences.encode(config)
         try saveLock.withLock {
-            try secretStore.savePassword(config.password)
+            try secretStore.savePassword(credentials.password)
             lock.withLock {
                 if configError != nil || storedConfig.username != config.username || storedConfig.password != config.password {
                     authenticationRevision &+= 1
                 }
                 storedConfig = config
                 configError = nil
+                authenticationCredentials = .success(credentials)
                 if defaults.data(forKey: configKeyV2) != encoded { defaults.set(encoded, forKey: configKeyV2) }
             }
             clearLegacy(passwordFallbackURL)
