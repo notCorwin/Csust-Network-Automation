@@ -57,10 +57,13 @@ public func interfaceIPv4Addresses() -> [String: String] {
         guard let addr = p.pointee.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
         let up = (p.pointee.ifa_flags & UInt32(IFF_UP | IFF_RUNNING)) == UInt32(IFF_UP | IFF_RUNNING)
         var ipv4 = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        if let text = buf.withUnsafeMutableBufferPointer({ inet_ntop(AF_INET, &ipv4, $0.baseAddress, socklen_t(INET_ADDRSTRLEN)) }) {
-            entries.append(.init(interfaceName: String(cString: p.pointee.ifa_name), ip: String(cString: text), isUpAndRunning: up))
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        let ip = buffer.withUnsafeMutableBufferPointer { buffer -> String? in
+            guard let text = inet_ntop(AF_INET, &ipv4, buffer.baseAddress, socklen_t(buffer.count)) else { return nil }
+            return String(cString: text)
         }
+        guard let ip else { continue }
+        entries.append(.init(interfaceName: String(cString: p.pointee.ifa_name), ip: ip, isUpAndRunning: up))
     }
     return selectPrimaryIPv4Addresses(from: entries)
 }
